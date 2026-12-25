@@ -17,6 +17,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -122,6 +123,7 @@ impl TerminalHandle {
         let process = Arc::new(Process {
             pid: child.id(),
             child: Mutex::new(Some(child)),
+            stopping: AtomicBool::new(false),
         });
 
         start_pipe(
@@ -171,6 +173,10 @@ fn reset_signals() -> io::Result<()> {
 pub(in crate::service) struct Process {
     pid: u32,
     child: Mutex<Option<Child>>,
+    /// The client asked to stop this command with SIGTERM while the leader
+    /// was still running. Set under the `child` lock, so the waiter's read
+    /// after `reap` cannot miss a stop that was delivered.
+    stopping: AtomicBool,
 }
 
 impl Process {
@@ -189,7 +195,14 @@ impl Process {
             unsafe { libc::killpg(pgid, libc::SIGTERM) };
         }
         self.reap();
-        if failed && unsafe { libc::killpg(pgid, 0) } == 0 {
+        // A stop the client asked for is different from a signal death it
+        // did not: the leader can die on SIGTERM while a descendant that
+        // ignores it keeps running, and once the leader is reaped no later
+        // signal reaches that descendant. Escalate for it like a failure.
+        // Reading after `reap` (which takes the `child` lock `signal` holds
+        // while recording the stop) cannot miss a delivered stop.
+        let stop = failed || self.stopping.load(Ordering::SeqCst);
+        if stop && unsafe { libc::killpg(pgid, 0) } == 0 {
             escalate(pgid, escalations);
         }
         exit
@@ -214,6 +227,7 @@ impl Process {
 
     /// Sends `signal` to the process group and the child until the waiter reaps it.
     pub(in crate::service) fn signal(&self, signal: ProcessSignal) -> Result<()> {
+        let stopping = matches!(signal, ProcessSignal::Term);
         let signal = match signal {
             ProcessSignal::Term => libc::SIGTERM,
             ProcessSignal::Int => libc::SIGINT,
@@ -222,6 +236,12 @@ impl Process {
         let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         if child.is_none() || has_exited(self.pid) {
             return Ok(());
+        }
+        // Record the stop before delivering it, while holding the lock the
+        // waiter reaps under: if the leader dies on this SIGTERM, the waiter
+        // still escalates against descendants that ignored it.
+        if stopping {
+            self.stopping.store(true, Ordering::SeqCst);
         }
         let pid = i32::try_from(self.pid).context("invalid pid")?;
         // SAFETY: the unreaped child keeps its PID and group ID reserved.
