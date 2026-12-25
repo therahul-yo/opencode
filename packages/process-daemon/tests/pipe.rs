@@ -606,6 +606,35 @@ fn a_failed_commands_background_process_that_ignores_term_is_killed() {
 }
 
 #[test]
+fn a_stopped_commands_background_process_that_ignores_term_is_killed() {
+    let service = TerminalService::default();
+    // The sleeper inherits SIG_IGN; the leader takes SIGTERM again before
+    // `ready`, so stopping the command ends the leader but not the sleeper.
+    let (info, file) = start(
+        &service,
+        "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $!; trap - TERM; echo ready; exec sleep 30",
+    );
+    let pid: i32 = first_line(&file).parse().unwrap();
+    let _sleeper = KillOnDrop(pid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&file.0)
+        .unwrap()
+        .contains("ready")
+    {
+        assert!(Instant::now() < deadline, "leader never became ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    service.signal(info.id, ProcessSignal::Term).unwrap();
+    let exit = service.wait(info.id).unwrap().recv().unwrap();
+    assert_eq!(exit.signal.as_deref(), Some("SIGTERM"));
+    service.terminate(info.id).unwrap();
+    // Escalation outlives the record, like a failed command's, and the
+    // sleeper only dies once the grace period ends.
+    assert!(alive(pid));
+    wait_dead(pid, Duration::from_secs(5));
+}
+
+#[test]
 fn metadata_round_trips_and_is_capped() {
     let service = TerminalService::default();
     let file = TempPath::new("metadata");
