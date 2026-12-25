@@ -342,6 +342,28 @@ describe("Shell on the process daemon", () => {
     }),
   )
 
+  // On the test clock: the grace period passes without waiting for it.
+  it.effect("still escalates to SIGKILL when the leader exits on SIGTERM", () =>
+    Effect.gen(function* () {
+      const env = yield* daemonShells()
+      yield* env.withShell(env.directory, (shell) =>
+        Effect.gen(function* () {
+          const info = yield* shell.create({
+            shell: "/bin/sh",
+            command: "sh -c 'trap \"\" TERM; sleep 60'; echo ended",
+          })
+          yield* shell.stop(info.id, "killed")
+          // The fake daemon ends the leader on SIGTERM; a descendant ignoring it would still be running,
+          // so the command counting as ended must not skip the escalation.
+          expect((yield* shell.wait(info.id)).status).toBe("killed")
+          expect(env.signals(1)).toEqual(["SIGTERM"])
+          yield* until(TestClock.adjust("1 second").pipe(Effect.map(() => env.signals(1).length > 1)))
+          expect(env.signals(1)).toEqual(["SIGTERM", "SIGKILL"])
+        }),
+      )
+    }),
+  )
+
   it.live("forgets a command in the daemon before deleting its file on remove, and keeps the file on eviction", () =>
     Effect.gen(function* () {
       const env = yield* daemonShells()
