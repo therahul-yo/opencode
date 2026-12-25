@@ -412,15 +412,12 @@ const makeRunPool = <E, Extra = {}>(options: {
       run.timeoutDeadline = undefined
       yield* store(run)
       yield* run.process.signal("SIGTERM").pipe(Effect.ignore)
+      // Escalate even if the leader exits on SIGTERM: a descendant that ignores it would otherwise keep
+      // running, and the command already counting as ended must not skip the SIGKILL.
       run.stopping = yield* options.fork(
-        Effect.gen(function* () {
-          const ended = yield* Deferred.await(run.done).pipe(
-            Effect.timeoutOption(options.stopGrace ?? STOP_GRACE),
-            Effect.exit,
-          )
-          if (Exit.isSuccess(ended) && Option.isNone(ended.value))
-            yield* run.process.signal("SIGKILL").pipe(Effect.ignore)
-        }),
+        Effect.sleep(options.stopGrace ?? STOP_GRACE).pipe(
+          Effect.andThen(run.process.signal("SIGKILL").pipe(Effect.ignore)),
+        ),
       )
     }).pipe(Effect.uninterruptible)
 
